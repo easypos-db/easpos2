@@ -14,8 +14,6 @@ const worker = {
           if(!result.ok)console.error("Trendyol sipariş kontrolü başarısız:",result.status||result.error||"bilinmeyen hata");
         };
         await run();
-        await new Promise(resolve=>setTimeout(resolve,30_000));
-        await run();
       })());
       return;
     }

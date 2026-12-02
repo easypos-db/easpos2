@@ -133,9 +133,14 @@ async function fetchTrendyolStores(db:any,env:any,executor:string,supplierId=TY_
  })).filter((store:any)=>store.id&&store.active);
  const stores=active.map((store:any)=>({...store,supplierId,brand:account.brand,name:store.name||account.name}));
  await ensureTrendyolMapping(db);
+ const updatedAt=Date.now();
+ const storeIds=stores.map((store:any)=>store.id);
+ const deactivateMissing=storeIds.length
+  ?db.prepare(`UPDATE trendyol_account_stores SET active=0,updated_at=? WHERE supplier_id=? AND active=1 AND store_id NOT IN (${storeIds.map(()=>'?').join(',')})`).bind(updatedAt,supplierId,...storeIds)
+  :db.prepare('UPDATE trendyol_account_stores SET active=0,updated_at=? WHERE supplier_id=? AND active=1').bind(updatedAt,supplierId);
  await db.batch([
-  db.prepare('UPDATE trendyol_account_stores SET active=0,updated_at=? WHERE supplier_id=?').bind(Date.now(),supplierId),
-  ...stores.map((store:any)=>db.prepare('INSERT INTO trendyol_account_stores (supplier_id,store_id,brand,store_name,working_status,delivery_type,active,updated_at) VALUES (?,?,?,?,?,?,1,?) ON CONFLICT(supplier_id,store_id) DO UPDATE SET brand=excluded.brand,store_name=excluded.store_name,working_status=excluded.working_status,delivery_type=excluded.delivery_type,active=1,updated_at=excluded.updated_at').bind(supplierId,store.id,store.brand,store.name,store.workingStatus,store.deliveryType,Date.now()))
+  deactivateMissing,
+  ...stores.map((store:any)=>db.prepare('INSERT INTO trendyol_account_stores (supplier_id,store_id,brand,store_name,working_status,delivery_type,active,updated_at) VALUES (?,?,?,?,?,?,1,?) ON CONFLICT(supplier_id,store_id) DO UPDATE SET brand=excluded.brand,store_name=excluded.store_name,working_status=excluded.working_status,delivery_type=excluded.delivery_type,active=1,updated_at=excluded.updated_at WHERE trendyol_account_stores.brand<>excluded.brand OR trendyol_account_stores.store_name<>excluded.store_name OR trendyol_account_stores.working_status<>excluded.working_status OR trendyol_account_stores.delivery_type<>excluded.delivery_type OR trendyol_account_stores.active<>1').bind(supplierId,store.id,store.brand,store.name,store.workingStatus,store.deliveryType,updatedAt))
  ]);
  const row=await db.prepare('SELECT store_id FROM trendyol_accounts WHERE supplier_id=?').bind(supplierId).first();
  if(!row?.store_id&&stores[0])await db.prepare('UPDATE trendyol_accounts SET store_id=?,updated_at=? WHERE supplier_id=? AND store_id=\'\'').bind(stores[0].id,Date.now(),supplierId).run();
