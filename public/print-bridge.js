@@ -190,16 +190,33 @@ async function archivePrintJob(job) {
   const content = String(job.content || '');
   const marker = '\n__ESCPOS_JSON__:';
   const index = content.indexOf(marker);
-  if (index < 0) return;
+  const text = index < 0 ? content : content.slice(0, index);
+  const printed = {};
+  for (const line of text.split(/\r?\n/)) {
+    const match = line.match(/^\s*(Müşteri|Musteri|Telefon|Tel|Adres|Kanal)\s*:\s*(.*)$/i);
+    if (!match) continue;
+    const field = normalizeText(match[1]);
+    if (field === 'musteri') printed.name ||= match[2].trim();
+    else if (field === 'telefon' || field === 'tel') printed.phone ||= match[2].trim();
+    else if (field === 'adres') printed.address ||= match[2].trim();
+    else if (field === 'kanal') printed.platform ||= match[2].trim();
+  }
+  let payload = {};
   try {
-    const payload = JSON.parse(content.slice(index + marker.length).trim());
+    if (index >= 0) payload = JSON.parse(content.slice(index + marker.length).trim());
+  } catch {
+    // Use the human-readable ticket fields when its structured payload is absent or malformed.
+  }
+  const name = job.customer_name || payload.customerName || printed.name;
+  if (!name) return;
+  try {
     await upsertCustomer({
-      name: payload.customerName,
-      phone: payload.phone,
-      address: payload.address,
-      platform: payload.channel,
-      lastOrderAt: payload.createdAt,
-    }, payload.orderNo || job.order_id || '');
+      name,
+      phone: job.customer_phone || payload.phone || printed.phone,
+      address: job.customer_address || payload.address || printed.address,
+      platform: job.order_platform || payload.channel || printed.platform || 'Restoran',
+      lastOrderAt: job.order_created || payload.createdAt || job.created_at,
+    }, job.order_id || payload.orderNo || '');
   } catch {
     console.error('A print job could not be added to the local customer archive.');
   }
