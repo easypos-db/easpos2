@@ -31,8 +31,14 @@ function normalizeText(value) {
 }
 
 function archiveKey(customer) {
-  const phone = String(customer.phone || '').replace(/\D/g, '').slice(0, 15);
+  const phone = archivePhone(customer.phone, customer.platform, customer.platforms);
   return phone.length >= 8 ? 'tel:' + phone : 'ad:' + normalizeText(customer.name) + '|adres:' + normalizeText(customer.address);
+}
+
+function archivePhone(value, platform, platforms) {
+  const phone = String(value || '').replace(/\D/g, '').slice(0, 15);
+  const isTrendyol = normalizeText([platform, ...(Array.isArray(platforms) ? platforms : [])].join(' ')).includes('trendyol');
+  return isTrendyol && phone.endsWith('8502419090') ? '' : phone;
 }
 
 async function readCustomerFile() {
@@ -70,7 +76,8 @@ async function upsertCustomers(entries) {
         address: String(entry?.address ?? entry?.area ?? '').trim().slice(0, 240),
         platform: String(entry?.platform || 'Restoran').trim().slice(0, 40),
       };
-      if (!customer.name || isTableCustomer(customer.name)) continue;
+      if (archivePhone(customer.phone, customer.platform, entry?.platforms) === '') customer.phone = '';
+      if (!customer.name || !customer.address || isTableCustomer(customer.name)) continue;
       const key = archiveKey(customer);
       const orderId = String(entry?.orderId || entry?.order_id || '');
       const when = Number(entry?.lastOrderAt ?? entry?.createdAt ?? entry?.created) || Date.now();
@@ -111,8 +118,20 @@ async function upsertCustomer(input, orderId = '') {
 async function cleanupCustomerArchive() {
   archiveWrite = archiveWrite.catch(() => {}).then(async () => {
     const rows = await readCustomerFile();
-    const customers = rows.filter((row) => !isTableCustomer(row?.name));
-    if (customers.length !== rows.length) await saveCustomers(customers);
+    const byKey = new Map();
+    for (const source of rows) {
+      if (!source?.name || isTableCustomer(source.name)) continue;
+      const row = { ...source, phone: archivePhone(source.phone, source.platform, source.platforms) };
+      const key = archiveKey(row), existing = byKey.get(key);
+      if (!existing) byKey.set(key, row);
+      else {
+        existing.orderCount = Math.max(Number(existing.orderCount) || 0, Number(row.orderCount) || 0);
+        existing.lastOrderAt = Math.max(Number(existing.lastOrderAt) || 0, Number(row.lastOrderAt) || 0);
+        existing.platforms = [...new Set([...(existing.platforms || []), ...(row.platforms || []), existing.platform, row.platform].filter(Boolean))];
+      }
+    }
+    const customers = [...byKey.values()];
+    if (customers.length !== rows.length || customers.some((row, index) => row.phone !== rows[index]?.phone)) await saveCustomers(customers);
   });
   await archiveWrite;
 }
