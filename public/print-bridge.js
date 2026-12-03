@@ -35,7 +35,7 @@ function archiveKey(customer) {
   return phone.length >= 8 ? 'tel:' + phone : 'ad:' + normalizeText(customer.name) + '|adres:' + normalizeText(customer.address);
 }
 
-async function readCustomers() {
+async function readCustomerFile() {
   try {
     const rows = JSON.parse(await readFile(archivePath, 'utf8'));
     return Array.isArray(rows) ? rows : [];
@@ -45,48 +45,76 @@ async function readCustomers() {
   }
 }
 
+function isTableCustomer(name) {
+  return /^masa\s*\d*/i.test(String(name || '').trim());
+}
+
+async function readCustomers() {
+  return (await readCustomerFile()).filter((row) => !isTableCustomer(row?.name));
+}
+
 async function saveCustomers(rows) {
   const temporary = archivePath + '.tmp';
   await writeFile(temporary, JSON.stringify(rows, null, 2), { encoding: 'utf8', mode: 0o600 });
   await rename(temporary, archivePath);
 }
 
-async function upsertCustomer(input, orderId = '') {
-  const customer = {
-    name: String(input?.name ?? input?.customerName ?? '').trim().slice(0, 90),
-    phone: String(input?.phone || '').replace(/[^\d+]/g, '').slice(0, 30),
-    address: String(input?.address ?? input?.area ?? '').trim().slice(0, 240),
-    platform: String(input?.platform || 'Restoran').trim().slice(0, 40),
-  };
-  if (!customer.name) return null;
-  const key = archiveKey(customer);
-  const when = Number(input?.lastOrderAt ?? input?.createdAt) || Date.now();
+async function upsertCustomers(entries) {
   archiveWrite = archiveWrite.catch(() => {}).then(async () => {
     const rows = await readCustomers();
-    const existing = rows.find((row) => row.id === key || archiveKey(row) === key);
-    const row = existing || { id: key, platforms: [], orderCount: 0, lastOrderAt: 0, _orderIds: [] };
-    row.name = customer.name || row.name;
-    row.phone = customer.phone || row.phone || '';
-    row.address = customer.address || row.address || '';
-    row.platforms = [...new Set([...(row.platforms || []), row.platform, customer.platform].filter(Boolean))];
-    row.platform = customer.platform || row.platform || 'Restoran';
-    row.updatedAt = Date.now();
-    if (orderId) {
-      row._orderIds = Array.isArray(row._orderIds) ? row._orderIds : [];
-      if (!row._orderIds.includes(String(orderId))) {
-        row._orderIds.push(String(orderId));
-        if (row._orderIds.length > 1000) row._orderIds = row._orderIds.slice(-1000);
-        row.orderCount = (Number(row.orderCount) || 0) + 1;
+    const saved = [];
+    for (const entry of entries) {
+      const customer = {
+        name: String(entry?.name ?? entry?.customer ?? entry?.customerName ?? '').trim().slice(0, 90),
+        phone: String(entry?.phone || '').replace(/[^\d+]/g, '').slice(0, 30),
+        address: String(entry?.address ?? entry?.area ?? '').trim().slice(0, 240),
+        platform: String(entry?.platform || 'Restoran').trim().slice(0, 40),
+      };
+      if (!customer.name || isTableCustomer(customer.name)) continue;
+      const key = archiveKey(customer);
+      const orderId = String(entry?.orderId || entry?.order_id || '');
+      const when = Number(entry?.lastOrderAt ?? entry?.createdAt ?? entry?.created) || Date.now();
+      const existing = rows.find((row) => row.id === key || archiveKey(row) === key);
+      const row = existing || { id: key, platforms: [], orderCount: 0, lastOrderAt: 0, _orderIds: [] };
+      row.name = customer.name || row.name;
+      row.phone = customer.phone || row.phone || '';
+      row.address = customer.address || row.address || '';
+      row.platforms = [...new Set([...(row.platforms || []), row.platform, customer.platform].filter(Boolean))];
+      row.platform = customer.platform || row.platform || 'Restoran';
+      row.updatedAt = Date.now();
+      if (orderId) {
+        row._orderIds = Array.isArray(row._orderIds) ? row._orderIds : [];
+        if (!row._orderIds.includes(orderId)) {
+          row._orderIds.push(orderId);
+          if (row._orderIds.length > 1000) row._orderIds = row._orderIds.slice(-1000);
+          row.orderCount = (Number(row.orderCount) || 0) + 1;
+        }
+        row.lastOrderAt = Math.max(Number(row.lastOrderAt) || 0, when);
       }
-      row.lastOrderAt = Math.max(Number(row.lastOrderAt) || 0, when);
+      if (!existing) rows.push(row);
+      saved.push(row);
     }
-    if (!existing) rows.push(row);
-    rows.sort((a, b) => String(a.name).localeCompare(String(b.name), 'tr'));
-    await saveCustomers(rows);
-    return row;
+    if (saved.length) {
+      rows.sort((a, b) => String(a.name).localeCompare(String(b.name), 'tr'));
+      await saveCustomers(rows);
+    }
+    return saved;
+  });
+  return await archiveWrite;
+}
+
+async function upsertCustomer(input, orderId = '') {
+  const saved = await upsertCustomers([{ ...input, orderId: orderId || input?.orderId || '' }]);
+  return saved[0] || null;
+}
+
+async function cleanupCustomerArchive() {
+  archiveWrite = archiveWrite.catch(() => {}).then(async () => {
+    const rows = await readCustomerFile();
+    const customers = rows.filter((row) => !isTableCustomer(row?.name));
+    if (customers.length !== rows.length) await saveCustomers(customers);
   });
   await archiveWrite;
-  return (await readCustomers()).find((row) => row.id === key) || null;
 }
 
 function sendJson(response, status, value, origin) {
@@ -119,6 +147,8 @@ async function readJson(request) {
   return JSON.parse(Buffer.concat(chunks).toString('utf8') || '{}');
 }
 
+await cleanupCustomerArchive();
+
 const customerServer = createServer(async (request, response) => {
   const origin = allowedOrigin(request.headers.origin);
   if (request.headers.origin && !origin) return sendJson(response, 403, { error: 'Origin not allowed.' });
@@ -142,9 +172,12 @@ const customerServer = createServer(async (request, response) => {
   if (url.pathname === '/customers/upsert' && request.method === 'POST') {
     try {
       const input = await readJson(request);
-      const customer = await upsertCustomer(input, input?.orderId || '');
-      if (!customer) return sendJson(response, 422, { error: 'Customer name is required.' }, origin);
-      return sendJson(response, 200, { ok: true, customer }, origin);
+      const isBulk = Array.isArray(input) || Array.isArray(input?.customers);
+      const entries = Array.isArray(input) ? input : Array.isArray(input?.customers) ? input.customers : [input];
+      if (!entries.length || entries.length > 40) return sendJson(response, 413, { error: 'Customer batch must contain 1 to 40 entries.' }, origin);
+      const saved = await upsertCustomers(entries);
+      if (!isBulk && !saved[0]) return sendJson(response, 422, { error: 'Customer name is required.' }, origin);
+      return sendJson(response, 200, isBulk ? { ok: true, imported: saved.length, skipped: entries.length - saved.length } : { ok: true, customer: saved[0] }, origin);
     } catch (error) {
       return sendJson(response, error?.message === 'request_too_large' ? 413 : 400, { error: 'Invalid customer request.' }, origin);
     }
@@ -208,7 +241,7 @@ async function archivePrintJob(job) {
     // Use the human-readable ticket fields when its structured payload is absent or malformed.
   }
   const name = job.customer || job.customer_name || payload.customerName || printed.name;
-  if (!name) return;
+  if (job.service_type === 'table' || !name || isTableCustomer(name)) return;
   try {
     await upsertCustomer({
       name,
