@@ -312,7 +312,40 @@ function printEthernet(job) {
   });
 }
 
-async function report(names) { try { await fetch(base + '/api/print-bridge/heartbeat', { method: 'POST', headers: { Authorization: 'Bearer ' + token, 'Content-Type': 'application/json' }, body: JSON.stringify({ printers: names }) }); } catch {} }
+const heartbeatInterval = 45_000;
+const heartbeatRetryDelay = 5_000;
+let lastReportedPrinters;
+let lastHeartbeat = -Infinity;
+let heartbeatRetryAt = -Infinity;
+let heartbeatInFlight = false;
+
+async function report(names) {
+  const printers = [...new Set(names)].sort();
+  const signature = JSON.stringify(printers);
+  const now = performance.now();
+  if (heartbeatInFlight || now < heartbeatRetryAt
+      || (signature === lastReportedPrinters && now - lastHeartbeat < heartbeatInterval)) return;
+  heartbeatInFlight = true;
+  try {
+    const response = await fetch(base + '/api/print-bridge/heartbeat', {
+      method: 'POST',
+      headers: { Authorization: 'Bearer ' + token, 'Content-Type': 'application/json' },
+      body: JSON.stringify({ printers }),
+      signal: AbortSignal.timeout(4_000),
+    });
+    if (response.ok) {
+      lastReportedPrinters = signature;
+      lastHeartbeat = now;
+      heartbeatRetryAt = -Infinity;
+    } else {
+      heartbeatRetryAt = performance.now() + heartbeatRetryDelay;
+    }
+  } catch {
+    heartbeatRetryAt = performance.now() + heartbeatRetryDelay;
+  } finally {
+    heartbeatInFlight = false;
+  }
+}
 async function ack(id, ok, error = '') { try { await fetch(base + '/api/print-queue', { method: 'POST', headers: { Authorization: 'Bearer ' + token, 'Content-Type': 'application/json' }, body: JSON.stringify({ id, ok, error }) }); } catch {} }
 async function print(job) {
   const buf = buildTicketBuffer(job);
@@ -329,7 +362,7 @@ async function print(job) {
 console.log('EasyPOS Local Print Bridge started. Printer names and tokens are not logged.');
 while (true) {
   const detected = await printers();
-  await report(detected);
+  void report(detected); // Presence reporting must not delay receipt polling.
   try {
     const response = await fetch(base + '/api/print-queue', { headers: { Authorization: 'Bearer ' + token } });
     if (response.ok) {

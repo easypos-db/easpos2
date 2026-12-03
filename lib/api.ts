@@ -587,7 +587,25 @@ async function handleCore(request:Request,db:any,env?:any){try{
   if(method!=='POST')return json({error:'Webhook için POST kullan.'},405);const platform=path.endsWith('trendyol')?'Trendyol':'Yemeksepeti';const auth=request.headers.get('authorization')||'',token=auth.startsWith('Bearer ')?auth.slice(7):'';if(!token)return json({error:'Webhook anahtarı gerekli.'},401);const key=await db.prepare('SELECT token_hash FROM webhook_tokens WHERE platform=?').bind(platform).first();if(!key||!equal(await hashToken(token),key.token_hash))return json({error:'Webhook anahtarı geçersiz.'},401);let payload:any;try{payload=await request.json()}catch{return json({error:'JSON gövdesi geçersiz.'},400)};try{return json(await saveWebhookOrder(db,platform,payload),200)}catch(e:any){if(e.status)return json({error:e.message},e.status);throw e}
  }
  if(path==='/api/print-bridge/heartbeat'){
-  if(method!=='POST')return json({error:'POST bekleniyor.'},405);const token=(request.headers.get('authorization')||'').replace(/^Bearer\s+/i,'');const row=await db.prepare('SELECT token_hash FROM print_bridge_tokens WHERE revoked=0 ORDER BY created_at DESC LIMIT 1').first();if(!token||!row||!equal(await hashToken(token),row.token_hash))return json({error:'Köprü anahtarı geçersiz.'},401);let b:any;try{b=await request.json()}catch{return json({error:'Geçersiz JSON.'},400)}const detected=Array.isArray(b.printers)?b.printers.slice(0,100).map((x:any)=>String(x).slice(0,120)):[];if(detected.length){const now=Date.now();await db.batch([...detected.map((name:string)=>db.prepare('UPDATE printer_devices SET last_seen=? WHERE active=1 AND (name=? OR address=?)').bind(now,name,name)),...detected.map((name:string)=>db.prepare('INSERT INTO printer_discovery (name,last_seen) VALUES (?,?) ON CONFLICT(name) DO UPDATE SET last_seen=excluded.last_seen').bind(name,now)),db.prepare('DELETE FROM printer_discovery WHERE last_seen<?').bind(now-300000)])}return json({ok:true})
+  if(method!=='POST')return json({error:'POST bekleniyor.'},405);
+  const token=(request.headers.get('authorization')||'').replace(/^Bearer\s+/i,'');
+  const row=await db.prepare('SELECT token_hash FROM print_bridge_tokens WHERE revoked=0 ORDER BY created_at DESC LIMIT 1').first();
+  if(!token||!row||!equal(await hashToken(token),row.token_hash))return json({error:'Köprü anahtarı geçersiz.'},401);
+  let b:any;try{b=await request.json()}catch{return json({error:'Geçersiz JSON.'},400)}
+  const detected = Array.isArray(b?.printers)
+    ? [...new Set<string>(b.printers.slice(0,100).map((x:any)=>String(x).slice(0,120)))]
+    : [];
+  if (detected.length) {
+   const now = Date.now();
+   // Protect the database even while older bridges still report every polling cycle.
+   const stale = now - 30_000;
+   await db.batch([
+    ...detected.map(name=>db.prepare('UPDATE printer_devices SET last_seen=? WHERE active=1 AND (name=? OR address=?) AND (last_seen IS NULL OR last_seen<=?)').bind(now,name,name,stale)),
+    ...detected.map(name=>db.prepare('INSERT INTO printer_discovery (name,last_seen) VALUES (?,?) ON CONFLICT(name) DO UPDATE SET last_seen=excluded.last_seen WHERE printer_discovery.last_seen<=?').bind(name,now,stale)),
+    db.prepare('DELETE FROM printer_discovery WHERE last_seen<?').bind(now-300_000),
+   ]);
+  }
+  return json({ok:true})
  }
  if(path==='/api/print-queue'){
   const token=(request.headers.get('authorization')||'').replace(/^Bearer\s+/i,'');if(!token)return json({error:'Köprü anahtarı gerekli.'},401);const row=await db.prepare('SELECT id,token_hash FROM print_bridge_tokens WHERE revoked=0 ORDER BY created_at DESC LIMIT 1').first();if(!row||!equal(await hashToken(token),row.token_hash))return json({error:'Köprü anahtarı geçersiz.'},401);
