@@ -507,6 +507,10 @@ for(const [index,entry] of entries.entries()){
  if(note)notes.push({index,status:'product_note',note,source:'platform',created:now});
 }
 const brand=trendyol?trendyolBrand:brands.size>1?'mixed':brands.values().next().value||'wingy' ,customer=String(payload?.customer?.name??payload?.customerName??payload?.customer_name??payload?.name??'Online Müşteri').trim().slice(0,90),phone=String(payload?.customer?.phone??payload?.phone??'').slice(0,30),address=String(payload?.customer?.address??payload?.address??payload?.deliveryAddress??payload?.delivery_address??'').slice(0,240),note=String(payload?.note??payload?.orderNote??payload?.order_note??'').slice(0,500),discount=Math.max(0,Math.round(safeNumber(payload?.discount??payload?.discountAmount??payload?.discount_amount)*100)),bill=calculateBill(lines,notes,'amount',Math.min(discount,calculateBill(lines,notes,'none',0).subtotal)),payment=trendyol&&payload.onDelivery?'Kapıda Ödeme':platform==='Trendyol'?'Trendyol Online':'YS Online',paymentAmount=bill.discountAmount>0?bill.total:(Math.round(safeNumber(payload?.total??payload?.totalPrice??payload?.total_price)*100)||bill.total);const insert=db.prepare("INSERT INTO orders (brand,platform,service_type,table_no,phone,customer,area,items,adjustments,note,subtotal,discount_type,discount_value,discount_amount,refund_total,payments,total,payment,stage,version,created,business_day,demo) VALUES (?,?, 'package',NULL,?,?,?,?,?,?,?,?,?,?,0,?,?,?,1,1,?,?,0)").bind(brand,platform,phone,customer,address,JSON.stringify(lines),JSON.stringify(notes),note,bill.subtotal,'amount',bill.discountAmount,bill.discountAmount,JSON.stringify(trendyol&&payload.onDelivery?[]:[{method:payment,amount:paymentAmount,status:'paid',created:now}]),Math.max(0,paymentAmount),payment,now,day());
+const customerPhone=phoneKey(phone);
+const customerStatement=customer&&customerPhone.length>=8
+ ?db.prepare('INSERT INTO customers (id,name,phone,address,balance,updated_at) VALUES (?,?,?,?,0,?) ON CONFLICT(phone) DO UPDATE SET name=excluded.name,address=CASE WHEN length(excluded.address)=0 THEN customers.address ELSE excluded.address END,updated_at=excluded.updated_at').bind(crypto.randomUUID(),customer,customerPhone,address,now)
+ :null;
 const printTypes=['Mutfak',trendyol?'Adisyon':'Kurye'];
 const printers=await Promise.all(printTypes.map(type=>findTicketPrinter(db,type)));
 const printStatements=printTypes.flatMap((type,index)=>{
@@ -527,7 +531,8 @@ try{
   db.prepare('INSERT INTO events (order_id,actor,action,created,detail) SELECT order_id,?,?,?,? FROM external_orders WHERE platform=? AND external_id=?')
    .bind('integration:'+platform,'external_order_created',now,'Onaylı '+platform+' siparişi doğrudan hazırlamaya alındı',platform,externalId),
   ...printStatements,
-  ...[...observed].map(([code,name])=>db.prepare('INSERT INTO trendyol_account_products (supplier_id,store_id,external_id,external_name) VALUES (?,?,?,?) ON CONFLICT(supplier_id,store_id,external_id) DO UPDATE SET external_name=excluded.external_name').bind(supplierId,storeId,code,name))
+  ...[...observed].map(([code,name])=>db.prepare('INSERT INTO trendyol_account_products (supplier_id,store_id,external_id,external_name) VALUES (?,?,?,?) ON CONFLICT(supplier_id,store_id,external_id) DO UPDATE SET external_name=excluded.external_name').bind(supplierId,storeId,code,name)),
+  ...(customerStatement?[customerStatement]:[])
  ]);
  id=result[0].meta.last_row_id;
 }catch(error){

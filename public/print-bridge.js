@@ -207,14 +207,14 @@ async function archivePrintJob(job) {
   } catch {
     // Use the human-readable ticket fields when its structured payload is absent or malformed.
   }
-  const name = job.customer_name || payload.customerName || printed.name;
+  const name = job.customer || job.customer_name || payload.customerName || printed.name;
   if (!name) return;
   try {
     await upsertCustomer({
       name,
-      phone: job.customer_phone || payload.phone || printed.phone,
-      address: job.customer_address || payload.address || printed.address,
-      platform: job.order_platform || payload.channel || printed.platform || 'Restoran',
+      phone: job.phone || job.customer_phone || payload.phone || printed.phone,
+      address: job.area || job.customer_address || payload.address || printed.address,
+      platform: job.platform || job.order_platform || payload.channel || printed.platform || 'Restoran',
       lastOrderAt: job.order_created || payload.createdAt || job.created_at,
     }, job.order_id || payload.orderNo || '');
   } catch {
