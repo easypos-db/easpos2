@@ -77,7 +77,7 @@ async function upsertCustomers(entries) {
         platform: String(entry?.platform || 'Restoran').trim().slice(0, 40),
       };
       if (archivePhone(customer.phone, customer.platform, entry?.platforms) === '') customer.phone = '';
-      if (!customer.name || !customer.address || isTableCustomer(customer.name)) continue;
+      if (!customer.name || isTableCustomer(customer.name)) continue;
       const key = archiveKey(customer);
       const orderId = String(entry?.orderId || entry?.order_id || '');
       const when = Number(entry?.lastOrderAt ?? entry?.createdAt ?? entry?.created) || Date.now();
