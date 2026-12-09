@@ -35,7 +35,7 @@ test('PIN login is throttled and cross-origin login is rejected',async()=>{const
 
 test('menu-based orders use saved server prices and ignore a fabricated client total',async()=>{const db=await setup();const menu=await request(db,'menu');const soda=menu.products.find(p=>p.name==='Soda');const created=await request(db,'orders/create',{serviceType:'package',customer:'Test Customer',area:'Test Address',platform:'Trendyol',items:[{id:soda.id,quantity:2}],total:1});assert.equal(created.status,200);const o=(await request(db,'state')).orders.find(p=>p.id===created.id);assert.equal(o.total,140);assert.deepEqual(o.items,['2 × Soda · ₺70,00'])});
 
-test('Easy Wingy accepts only pilot packages and queues each receipt once',async t=>{
+test('Easy Wingy accepts only pilot packages, preserves customer PII on the active order and queues each receipt once',async t=>{
   const db=await setup();
   const sync=()=>request(db,'integrations/trendyol/sync',{});
   await sync(); // Initialize the integration settings before supplying test credentials.
@@ -63,6 +63,8 @@ test('Easy Wingy accepts only pilot packages and queues each receipt once',async
   allow=true;
   assert.equal((await sync()).imported,1);
   assert.equal((await sync()).imported,0);
+  assert.equal(db.db.prepare("SELECT count(*) AS n FROM sqlite_master WHERE type='table' AND name='customers'").get().n,0);
+  const order=(await request(db,'state')).orders[0];assert.equal(order.customer,'Trendyol Müşteri');
   assert.deepEqual(db.db.prepare('SELECT printer_type FROM print_queue ORDER BY printer_type').all().map(r=>r.printer_type),['Adisyon','Mutfak']);
   assert.equal(db.db.prepare("SELECT external_id FROM trendyol_account_products WHERE supplier_id='788216' AND store_id='201813'").get().external_id,'72');
 });
@@ -108,25 +110,34 @@ test('product sales report keeps platform and price variants, applies comps and 
   assert.equal((await request(db,`reports/products?from=${today}&to=${today}`,undefined,'one')).status,403);
 });
 
-test('customer import keeps no-phone identities separate and records account ledger',async()=>{
+test('cloud customer archive and import APIs are disabled',async()=>{
   const db=await setup();
-  const imported=await request(db,'customers/manage',{action:'import',rows:[
-    {name:'Ayça F',phone:'',address:'Seferihisar Mahallesi 1',balance:125.5,orderCount:3},
-    {name:'Ayça F',phone:'',address:'Seferihisar Mahallesi 2',balance:0},
-    {name:'Masa 4',phone:'',address:'Salon',balance:20}
-  ]});
-  assert.equal(imported.status,200);assert.equal(imported.imported,2);assert.equal(imported.skipped,1);
-  const list=await request(db,'customers');assert.equal(list.customers.length,2);assert.ok(list.customers.every(row=>row.phone===''));
-  const customer=list.customers.find(row=>row.address.endsWith('1'));assert.ok(customer);
-  const ledger=await request(db,'customers/manage',{action:'ledger_list',id:customer.id});assert.equal(ledger.entries.length,1);assert.equal(ledger.entries[0].kind,'opening_balance');assert.equal(ledger.customer.balance,125.5);
-  assert.equal((await request(db,'customers/manage',{action:'ledger_add',id:customer.id,kind:'debit',amount:25,note:'Açık hesap'})).status,200);
-  const after=await request(db,'customers/manage',{action:'ledger_list',id:customer.id});assert.equal(after.customer.balance,150.5);assert.equal(after.entries.length,2);
+  assert.equal((await request(db,'customers')).status,410);
+  assert.equal((await request(db,'customers/archive-export')).status,410);
+  assert.equal((await request(db,'customers/manage',{action:'import',rows:[{name:'Local Only',phone:'',address:'Test'}]})).status,410);
+  assert.equal(db.db.prepare("SELECT count(*) AS n FROM sqlite_master WHERE type='table' AND name='customers'").get().n,0);
 });
 
-test('manual no-phone orders enter the customer archive once and expenses are isolated by date',async()=>{
+test('legacy D1 customer rows are neither returned nor modified by the API',async()=>{
+  const db=await setup();
+  db.db.exec("CREATE TABLE customers (id TEXT PRIMARY KEY,name TEXT NOT NULL,phone TEXT NOT NULL,address TEXT NOT NULL,balance INTEGER NOT NULL,updated_at INTEGER NOT NULL)");
+  db.db.prepare('INSERT INTO customers VALUES (?,?,?,?,?,?)').run('legacy-ref','Legacy Profile','5550000000','Legacy Address',0,1);
+  assert.equal((await request(db,'customers')).status,410);
+  const created=await request(db,'orders/create',{serviceType:'package',customer:'New Order Customer',phone:'',area:'Order Address',payment:'Nakit',items:[{id:'product-021',quantity:1}]});
+  assert.equal(created.status,200);
+  const row=db.db.prepare('SELECT * FROM customers').get();
+  assert.equal(row.name,'Legacy Profile');assert.equal(row.phone,'5550000000');assert.equal(row.address,'Legacy Address');
+  assert.equal(db.db.prepare('SELECT count(*) AS n FROM customers').get().n,1);
+});
+
+test('manual orders keep fulfillment details on orders without writing D1 customer profiles',async()=>{
   const db=await setup();
   const created=await request(db,'orders/create',{serviceType:'package',customer:'Ege T',phone:'',area:'Test Sokak 3',payment:'Nakit',items:[{id:'product-021',quantity:1}]});
-  assert.equal(created.status,200);const customers=await request(db,'customers');assert.equal(customers.customers.length,1);assert.equal(customers.customers[0].phone,'');assert.equal(customers.customers[0].orderCount,1);
+  assert.equal(created.status,200);
+  const order=(await request(db,'state')).orders.find(row=>row.id===created.id);
+  assert.equal(order.customer,'Ege T');assert.equal(order.area,'Test Sokak 3');assert.equal(order.phone,'');
+  assert.equal(db.db.prepare("SELECT count(*) AS n FROM sqlite_master WHERE type='table' AND name='customers'").get().n,0);
+  assert.equal((await request(db,'customers')).status,410);
   const today=new Intl.DateTimeFormat('en-CA',{timeZone:'Europe/Istanbul',year:'numeric',month:'2-digit',day:'2-digit'}).format(new Date());
   assert.equal((await request(db,'expenses/manage',{action:'add',category:'Ambalaj',amount:45.5,note:'Koli',day:today})).status,200);
   const expenses=await request(db,`expenses?from=${today}&to=${today}`);assert.equal(expenses.expenses.length,1);assert.equal(expenses.total,45.5);
